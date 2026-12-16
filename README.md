@@ -10,6 +10,10 @@ back-of-the-envelope roofline estimates first and measurements second.
 - **Batching is nearly free up to ~32 concurrent requests.** Per-request speed stays at ~35 tok/s while total throughput grows 31x.
 - **INT4 (AWQ) is 3.1x faster at small batch, but the advantage disappears at large batch.** Speedup falls from 3.1x (batch 1) to 2.0x (batch 64) to 1.0x (batch 256), as the roofline model predicts.
 - **Under a 30 tok/s per-user SLO, INT4 serves twice as many concurrent users** on the same GPU (~128 vs ~64).
+- **Under realistic online traffic, throughput and goodput diverge.** Pushing more load raises throughput to 3.9 req/s, but requests meeting the SLO (TTFT < 1 s, TPOT < 50 ms) peak at 1.8 req/s and then collapse to 0 as TTFT explodes from queueing.
+- **The chunked-prefill token budget is a real trade-off.** A 256-token budget keeps the worst inter-token stall at 89 ms but cuts capacity to 2.4 req/s; an 8192-token budget reaches 4.1 req/s but stalls ongoing streams for up to 0.5–1.1 s.
+- **Saturated MFU is ~50% in both offline and online tests**, which predicts online capacity from first principles (75 TFLOPS / (1,280 tokens × 15.2 GFLOP) ≈ 3.9 req/s, matching the measurement).
+- **A benchmarking pitfall:** reusing the same random prompts across runs gave a 99% prefix-cache hit rate and overstated capacity by 2.4x. All reported serving numbers use unique prompts per run.
 
 ## Setup
 
@@ -92,6 +96,75 @@ FP16 (plus dequantization), and at batch 256 both models are compute-bound and d
 ~128. Quantization's value is largest for latency-sensitive, low-to-medium concurrency deployments, and shrinks for
 pure offline throughput at very large batch.
 
+## 4. Experiment 4: online serving under realistic load
+
+The offline sweeps above control the batch size directly. A real service controls nothing: requests arrive at random
+times with different lengths, and vLLM's scheduler decides the batch every step (continuous batching).
+
+**Setup.** `vllm serve` (default settings, prefix caching on, chunked prefill on with the default 2048-token budget) and
+`vllm bench serve` with Poisson arrivals at 1–16 req/s and "all at once". Each run sends 200 requests with
+512–1536 input tokens and 128–384 output tokens, preceded by a warmup run so Triton JIT compilation does not land
+in the measurement. **Goodput** counts requests with TTFT < 1 s and TPOT < 50 ms (≥ 20 tok/s per user).
+([`scripts/serve_exp.sh`](scripts/serve_exp.sh))
+
+![Online load sweep](figures/serving_load_sweep.png)
+
+| Offered (req/s) | Completed (req/s) | Goodput (req/s) | TTFT p50 | TPOT p50 |
+|---|---|---|---|---|
+| 1 | 0.96 | 0.96 | 0.23 s | 34 ms |
+| 2 | 1.82 | **1.77** | 0.26 s | 39 ms |
+| 4 | 3.11 | 0.14 | 0.59 s | 74 ms |
+| 6 | 3.58 | 0 | 1.2 s | 122 ms |
+| 8 | 3.82 | 0 | 3.7 s | 116 ms |
+| all at once | **3.90** | 0 | 14.5 s | 123 ms |
+
+### Analysis
+
+- **TPOT breaks first, then TTFT.** Chunked prefill admits new prompts quickly, so TTFT stays low while each step gets
+  heavier and ongoing streams slow down. Once offered load exceeds capacity (~4 req/s), requests queue and TTFT grows
+  without bound.
+- **Capacity from first principles.** At saturation the GPU processes 3.9 × 1,280 ≈ 5,000 tokens/s ≈ 76 TFLOPS,
+  i.e. ~51% MFU, the same ~50% ceiling seen in the offline batch-256 run (53%). Dividing that ceiling by the FLOPs per
+  request predicts the measured 3.9 req/s.
+- **Little's law** explains the batch the scheduler sees: at 2 req/s with ~10 s per request, about 20 requests are in
+  flight.
+
+### Pitfall: accidental prefix-cache hits
+
+A first version of this sweep reused the same random seed for every load level, so every run after the first sent
+identical prompts. The server log showed a **99.2% prefix-cache hit rate**: prefill was skipped and capacity looked like
+9.25 req/s instead of 3.9 (2.4x overstated). Those invalid results are kept in
+[`results/serving/invalid_prefix_cache_reuse/`](results/serving/invalid_prefix_cache_reuse/) for reference. It also
+previews how much prefix caching is worth when prompts really do share a prefix.
+
+## 5. Experiment 5: chunked prefill token budget
+
+`max_num_batched_tokens` caps the tokens processed per scheduler step, **including the decode tokens of requests already
+generating**. Long prompts are split into chunks that fit the remaining budget. Same workload as Experiment 4,
+budgets 256 / 1024 / 2048 / 8192, offered load 2–8 req/s.
+
+![Chunked prefill trade-off](figures/chunked_prefill_tradeoff.png)
+
+| Budget | TTFT p50 @ 2 req/s | p99 inter-token latency @ 4 req/s | Max throughput |
+|---|---|---|---|
+| 256 | 431 ms | **89 ms** | 2.4 req/s |
+| 1024 | 271 ms | 210 ms | 3.2 req/s |
+| 2048 (default) | 246 ms | 331 ms | 3.8 req/s |
+| 8192 | 253 ms | 484 ms (1.1 s @ 8 req/s) | **4.1 req/s** |
+
+### Analysis
+
+- **Small budget → slower first token.** A 1,024-token prompt needs several steps to finish prefill, and each chunk
+  must wait for the previous one because later tokens attend to earlier KV.
+- **Large budget → stalls for everyone else.** A whole long prompt lands in one step, so that step takes hundreds of ms
+  and every streaming user sees the text freeze.
+- **Small budget also costs capacity.** With ~60 requests decoding, a 256 budget leaves under 200 tokens per step for
+  prefill, so new requests queue (TTFT p50 reaches 8 s at 4 req/s).
+- **Control.** The 2048 run matches the default-config run of Experiment 4 (3.12 vs 3.11 req/s at 4 req/s offered),
+  which confirms the default budget and that runs are reproducible.
+- **Takeaway.** Chat products that care about smooth streaming should lean smaller; throughput-oriented batch jobs
+  should lean larger.
+
 ## Reproduce
 
 ```bash
@@ -105,6 +178,10 @@ vllm bench latency --model Qwen/Qwen2.5-7B-Instruct --batch-size 1 --input-len 1
 python scripts/batch_sweep.py results/exp2_batch_sweep.json Qwen/Qwen2.5-7B-Instruct
 python scripts/batch_sweep.py results/exp3_awq_sweep.json Qwen/Qwen2.5-7B-Instruct-AWQ
 python scripts/plot.py .
+
+# Online serving (Experiments 4-5): each call starts and stops its own server
+bash scripts/run_exp4_5_v3.sh
+python scripts/plot_serving.py .
 ```
 
 ## Limitations
@@ -113,12 +190,15 @@ python scripts/plot.py .
 - One timed run per sweep point (batch-1 latency used 10 runs and varied < 2%).
 - Offline `LLM.generate` timing includes prefill (128 tokens × batch), which adds a small amount at large batch.
 - The "30 tok/s SLO" capacity is read off a coarse power-of-two grid.
+- Online runs use 200 requests per load level and a single run each; the other GPU in the server was occasionally used by another workload (light, separate CPU socket and PCIe root).
+- The model's `generation_config.json` enables repetition penalty and top-p in the server experiments, which adds a little sampling cost compared to the greedy offline runs.
 
 ## Next steps
 
 - [ ] Profile batch-1 decode with PyTorch Profiler / Nsight Systems to attribute the 22% gap
-- [ ] Online serving benchmark (`vllm bench serve`) with realistic request traces: TTFT, TPOT, goodput
-- [ ] Chunked prefill size vs TTFT/TPOT trade-off
+- [x] Online serving benchmark (`vllm bench serve`): TTFT, TPOT, goodput
+- [x] Chunked prefill size vs TTFT/TPOT trade-off
 - [ ] Prefix caching on/off with a shared system prompt
+- [ ] INT4 under online load: does quantization move the goodput peak?
 - [ ] Tensor parallelism across 2x A40
 - [ ] Trace one request through the vLLM codebase and write up the architecture
