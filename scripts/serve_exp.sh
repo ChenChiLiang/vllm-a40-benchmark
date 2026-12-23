@@ -10,7 +10,7 @@ vllm serve Qwen/Qwen2.5-7B-Instruct --host 127.0.0.1 --port 8011 --gpu-memory-ut
 SP=$!; trap "kill $SP 2>/dev/null" EXIT
 OUT=~/data/exp/results_serve/$TAG; mkdir -p $OUT
 until curl -s 127.0.0.1:8011/v1/models >/dev/null; do sleep 5; done
-B="vllm bench serve --backend vllm --base-url http://127.0.0.1:8011 --model Qwen/Qwen2.5-7B-Instruct --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.5 --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 --goodput ttft:1000 tpot:50"
+B="vllm bench serve --backend vllm --base-url http://127.0.0.1:8011 --model Qwen/Qwen2.5-7B-Instruct ${BENCH_DATA:---dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.5} --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,90,99 --goodput ttft:1000 tpot:50"
 $B --num-prompts 300 --request-rate inf --seed 999 >/dev/null 2>&1   # warmup (JIT)
 SEED=1000
 for RATE in $RATES; do

@@ -12,8 +12,9 @@ back-of-the-envelope roofline estimates first and measurements second.
 - **Under a 30 tok/s per-user SLO, INT4 serves twice as many concurrent users** on the same GPU (~128 vs ~64).
 - **Under realistic online traffic, throughput and goodput diverge.** Pushing more load raises throughput to 3.9 req/s, but requests meeting the SLO (TTFT < 1 s, TPOT < 50 ms) peak at 1.8 req/s and then collapse to 0 as TTFT explodes from queueing.
 - **The chunked-prefill token budget is a real trade-off.** A 256-token budget keeps the worst inter-token stall at 89 ms but cuts capacity to 2.4 req/s; an 8192-token budget reaches 4.1 req/s but stalls ongoing streams for up to 0.5–1.1 s.
-- **Saturated MFU is ~50% in both offline and online tests**, which predicts online capacity from first principles (75 TFLOPS / (1,280 tokens × 15.2 GFLOP) ≈ 3.9 req/s, matching the measurement).
-- **A benchmarking pitfall:** reusing the same random prompts across runs gave a 99% prefix-cache hit rate and overstated capacity by 2.4x. All reported serving numbers use unique prompts per run.
+- **Prefix caching raises capacity 2.5x when requests share a 1,024-token prefix** (3.1 → 7.8 req/s), halves TTFT at low load, and moves peak goodput from 1.4 to 3.3 req/s.
+- **Saturated MFU is ~50% in both offline and online tests**, which makes capacity roughly predictable: calibrated on Experiment 4, it predicted 3.2 req/s for the uncached workload of Experiment 6, against 3.12 measured. It overestimated the cached case (9.6 predicted, 7.8 measured).
+- **A benchmarking pitfall:** reusing the same random prompts across runs gave a 99% prefix-cache hit rate and overstated capacity by 2.4x. All reported serving numbers use fresh prompts for every load level.
 
 ## Setup
 
@@ -123,9 +124,9 @@ in the measurement. **Goodput** counts requests with TTFT < 1 s and TPOT < 50 ms
 - **TPOT breaks first, then TTFT.** Chunked prefill admits new prompts quickly, so TTFT stays low while each step gets
   heavier and ongoing streams slow down. Once offered load exceeds capacity (~4 req/s), requests queue and TTFT grows
   without bound.
-- **Capacity from first principles.** At saturation the GPU processes 3.9 × 1,280 ≈ 5,000 tokens/s ≈ 76 TFLOPS,
-  i.e. ~51% MFU, the same ~50% ceiling seen in the offline batch-256 run (53%). Dividing that ceiling by the FLOPs per
-  request predicts the measured 3.9 req/s.
+- **Utilization at saturation.** The GPU processes 3.9 × 1,280 ≈ 5,000 tokens/s ≈ 76 TFLOPS, i.e. ~51% MFU, close to
+  the offline batch-256 run (53%). This is a measurement, not a prediction; Experiment 6 uses it as a calibrated ceiling
+  and tests it on a different workload.
 - **Little's law** explains the batch the scheduler sees: at 2 req/s with ~10 s per request, about 20 requests are in
   flight.
 
@@ -134,8 +135,8 @@ in the measurement. **Goodput** counts requests with TTFT < 1 s and TPOT < 50 ms
 A first version of this sweep reused the same random seed for every load level, so every run after the first sent
 identical prompts. The server log showed a **99.2% prefix-cache hit rate**: prefill was skipped and capacity looked like
 9.25 req/s instead of 3.9 (2.4x overstated). Those invalid results are kept in
-[`results/serving/invalid_prefix_cache_reuse/`](results/serving/invalid_prefix_cache_reuse/) for reference. It also
-previews how much prefix caching is worth when prompts really do share a prefix.
+[`results/serving/invalid_prefix_cache_reuse/`](results/serving/invalid_prefix_cache_reuse/) for reference. Experiment 6
+measures prefix caching deliberately.
 
 ## 5. Experiment 5: chunked prefill token budget
 
@@ -161,9 +162,47 @@ budgets 256 / 1024 / 2048 / 8192, offered load 2–8 req/s.
 - **Small budget also costs capacity.** With ~60 requests decoding, a 256 budget leaves under 200 tokens per step for
   prefill, so new requests queue (TTFT p50 reaches 8 s at 4 req/s).
 - **Control.** The 2048 run matches the default-config run of Experiment 4 (3.12 vs 3.11 req/s at 4 req/s offered),
-  which confirms the default budget and that runs are reproducible.
+  consistent with a default budget of 2048 and with reproducible runs.
 - **Takeaway.** Chat products that care about smooth streaming should lean smaller; throughput-oriented batch jobs
   should lean larger.
+
+## 6. Experiment 6: prefix caching with a shared system prompt
+
+Every request starts with the same 1,024-token prefix (a long system prompt), followed by 128–384 unique tokens, and
+generates 128–384 tokens. The same prompts are sent to a server with prefix caching on (the default) and off
+(`--no-enable-prefix-caching`). ([`scripts/run_exp6_prefix.sh`](scripts/run_exp6_prefix.sh))
+
+![Prefix caching](figures/prefix_caching.png)
+
+| Offered (req/s) | Completed, off / on | Goodput, off / on | TTFT p50, off / on | TPOT p50, off / on |
+|---|---|---|---|---|
+| 1 | 0.96 / 0.96 | 0.96 / 0.96 | 250 / 119 ms | 36 / 30 ms |
+| 2 | 1.81 / 1.83 | **1.37** / 1.83 | 274 / 119 ms | 43 / 31 ms |
+| 4 | 2.88 / 3.30 | 0 / **3.30** | 1.0 / 0.14 s | 119 / 37 ms |
+| 6 | 3.08 / 4.43 | 0 / 2.37 | 2.6 / 0.20 s | 149 / 48 ms |
+| 8 | 3.11 / 5.25 | 0 / 1.05 | 7.9 / 0.26 s | 143 / 61 ms |
+| 12 | 3.14 / 6.24 | 0 / 0.44 | 11.7 / 0.34 s | 148 / 70 ms |
+| all at once | 3.12 / **7.82** | 0 / 0 | 20.0 / 4.4 s | 146 / 64 ms |
+
+### Predicted vs measured
+
+Predictions were made before seeing the results, using ~75 TFLOPS of usable compute (from Experiment 4) and
+15.2 GFLOP per token.
+
+| | Tokens computed per request | Predicted capacity | Measured |
+|---|---|---|---|
+| Caching off | 1,024 + 256 + 256 = 1,536 | 3.2 req/s | 3.12 req/s |
+| Caching on | 256 + 256 = 512 | 9.6 req/s | 7.82 req/s |
+
+### Analysis
+
+- **Without caching, the compute model works.** The prediction is within 3%.
+- **With caching, it is too optimistic.** Two untested explanations: caching skips prefill compute, but every decode step
+  still reads the KV of the shared prefix for each request; and with only 200 requests, the batch shrinks as the run
+  drains, which lowers average throughput.
+- **TTFT falls by about half, not by 5x.** Prefill work drops from 1,280 to 256 tokens, but TTFT also contains costs that
+  do not scale with prompt length.
+- **Ongoing streams benefit too.** With less prefill mixed into each step, TPOT at 4 req/s drops from 119 to 37 ms.
 
 ## Reproduce
 
@@ -182,6 +221,10 @@ python scripts/plot.py .
 # Online serving (Experiments 4-5): each call starts and stops its own server
 bash scripts/run_exp4_5_v3.sh
 python scripts/plot_serving.py .
+
+# Prefix caching (Experiment 6)
+bash scripts/run_exp6_prefix.sh
+python scripts/plot_prefix.py .
 ```
 
 ## Limitations
@@ -190,7 +233,7 @@ python scripts/plot_serving.py .
 - One timed run per sweep point (batch-1 latency used 10 runs and varied < 2%).
 - Offline `LLM.generate` timing includes prefill (128 tokens × batch), which adds a small amount at large batch.
 - The "30 tok/s SLO" capacity is read off a coarse power-of-two grid.
-- Online runs use 200 requests per load level and a single run each; the other GPU in the server was occasionally used by another workload (light, separate CPU socket and PCIe root).
+- Online runs use 200 requests per load level and a single run each, so ramp-up and drain affect the averages; the other GPU in the server was occasionally used by another workload (light, separate CPU socket and PCIe root).
 - The model's `generation_config.json` enables repetition penalty and top-p in the server experiments, which adds a little sampling cost compared to the greedy offline runs.
 
 ## Next steps
@@ -198,7 +241,7 @@ python scripts/plot_serving.py .
 - [ ] Profile batch-1 decode with PyTorch Profiler / Nsight Systems to attribute the 22% gap
 - [x] Online serving benchmark (`vllm bench serve`): TTFT, TPOT, goodput
 - [x] Chunked prefill size vs TTFT/TPOT trade-off
-- [ ] Prefix caching on/off with a shared system prompt
+- [x] Prefix caching on/off with a shared system prompt
 - [ ] INT4 under online load: does quantization move the goodput peak?
 - [ ] Tensor parallelism across 2x A40
 - [ ] Trace one request through the vLLM codebase and write up the architecture
