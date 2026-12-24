@@ -16,6 +16,8 @@ back-of-the-envelope roofline estimates first and measurements second.
 - **Saturated MFU is ~50% in both offline and online tests**, which makes capacity roughly predictable: calibrated on Experiment 4, it predicted 3.2 req/s for the uncached workload of Experiment 6, against 3.12 measured. It overestimated the cached case (9.6 predicted, 7.8 measured).
 - **A benchmarking pitfall:** reusing the same random prompts across runs gave a 99% prefix-cache hit rate and overstated capacity by 2.4x. All reported serving numbers use fresh prompts for every load level.
 
+For how the scheduler and KV cache work inside vLLM, see [How vLLM Schedules a Request](docs/ARCHITECTURE.md).
+
 ## Setup
 
 | Item | Value |
@@ -162,7 +164,7 @@ budgets 256 / 1024 / 2048 / 8192, offered load 2–8 req/s.
 - **Small budget also costs capacity.** With ~60 requests decoding, a 256 budget leaves under 200 tokens per step for
   prefill, so new requests queue (TTFT p50 reaches 8 s at 4 req/s).
 - **Control.** The 2048 run matches the default-config run of Experiment 4 (3.12 vs 3.11 req/s at 4 req/s offered),
-  consistent with a default budget of 2048 and with reproducible runs.
+  as expected: the vLLM source sets 2048 as the API server default for GPUs with less than 70 GiB of memory.
 - **Takeaway.** Chat products that care about smooth streaming should lean smaller; throughput-oriented batch jobs
   should lean larger.
 
@@ -244,4 +246,4 @@ python scripts/plot_prefix.py .
 - [x] Prefix caching on/off with a shared system prompt
 - [ ] INT4 under online load: does quantization move the goodput peak?
 - [ ] Tensor parallelism across 2x A40
-- [ ] Trace one request through the vLLM codebase and write up the architecture
+- [x] Trace one request through the vLLM codebase: [How vLLM Schedules a Request](docs/ARCHITECTURE.md)
